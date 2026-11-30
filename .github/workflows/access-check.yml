@@ -22,8 +22,8 @@ jobs:
             const { data: pr } = await github.rest.pulls.get({
               ...context.repo, pull_number: context.payload.pull_request.number });
             const body = pr.body || '';
-            const no = /-\s*\[x\]\s*No access granting required/i.test(body);
-            const yes = /-\s*\[x\]\s*Access granting required/i.test(body);
+            const no = /^\s*(?:[-*+]\s*)?\[x\]\s*No access granting required/im.test(body);
+            const yes = /^\s*(?:[-*+]\s*)?\[x\]\s*Access granting required/im.test(body);
             const link = body.match(/https:\/\/portal\.ananinja\.com\/#\/fsm\/tickets\/(\d+)/);
 
             const howTo =
