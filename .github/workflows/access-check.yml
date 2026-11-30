@@ -1,0 +1,55 @@
+name: access-check
+
+# Enforced on main/master in every repo by the org ruleset "Access check on main/master".
+# The developer answers in the PR description; editing the description re-runs the check.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+    branches: [main, master]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  access-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const body = pr.body || '';
+            const no = /-\s*\[x\]\s*No access granting required/i.test(body);
+            const yes = /-\s*\[x\]\s*Access granting required/i.test(body);
+            const link = body.match(/https:\/\/portal\.ananinja\.com\/#\/fsm\/tickets\/(\d+)/);
+
+            const howTo =
+              'Add this to the PR description and tick one box:\n\n' +
+              '```\n## Access\n' +
+              '- [ ] No access granting required\n' +
+              '- [ ] Access granting required. FSM ticket (must list the titles and accesses needed):\n```';
+
+            let error = null;
+            if (!no && !yes) error = 'Is access granting required? Tick one box in the **Access** section.\n\n' + howTo;
+            else if (no && yes) error = 'Tick only one box in the **Access** section.';
+            else if (yes && !link)
+              error = 'Access is required: paste the FSM ticket link (`https://portal.ananinja.com/#/fsm/tickets/<id>`) listing the titles and accesses needed.';
+
+            // One bot comment per PR, updated on every run.
+            const marker = '<!-- access-check -->';
+            const text = marker + '\n' + (error
+              ? `❌ **Access check:** ${error}`
+              : no
+                ? '✅ **Access check:** no access granting required.'
+                : `✅ **Access check:** FSM ticket [#${link[1]}](${link[0]}) linked.`);
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                ...context.repo, issue_number: pr.number, per_page: 100 });
+              const mine = comments.find(c => c.body && c.body.includes(marker));
+              if (mine) await github.rest.issues.updateComment({ ...context.repo, comment_id: mine.id, body: text });
+              else await github.rest.issues.createComment({ ...context.repo, issue_number: pr.number, body: text });
+            } catch (e) {
+              core.warning(`Could not post the PR comment: ${e.message}`);
+            }
+
+            if (error) core.setFailed(error.split('\n')[0]);
