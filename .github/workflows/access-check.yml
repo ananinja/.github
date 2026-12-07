@@ -1,30 +1,46 @@
 name: access-check
 
 # Enforced on main/master in every repo by the org ruleset "Access check on main/master".
-# The developer answers in the PR description. Ruleset-required workflows don't re-run on
-# description edits, so after editing, re-run the job (or push a commit). The check always
-# reads the current description from the API, so a re-run sees the edit.
+# The developer answers in the PR description.
+#
+# GitHub does not start ruleset-required workflows when a PR description is edited, so when
+# the answer is missing this job does not fail right away: it stays running and re-reads the
+# description every 20 seconds, and turns green by itself as soon as a box is ticked. Only if
+# nobody answers within WAIT_MINUTES does it fail (then re-run it, or push a commit).
 on:
   pull_request:
-    types: [opened, edited, synchronize, reopened]
+    types: [opened, edited, synchronize, reopened, ready_for_review]
     branches: [main, master]
 
 permissions:
   pull-requests: write
 
+# A new push replaces a run that is still waiting, instead of stacking waiting runs.
+concurrency:
+  group: access-check-${{ github.repository }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   access-check:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/github-script@v7
+        env:
+          WAIT_MINUTES: '30'
+          POLL_SECONDS: '20'
         with:
           script: |
-            const { data: pr } = await github.rest.pulls.get({
-              ...context.repo, pull_number: context.payload.pull_request.number });
-            const body = pr.body || '';
-            const no = /^\s*(?:[-*+]\s*)?\[x\]\s*No access granting required/im.test(body);
-            const yes = /^\s*(?:[-*+]\s*)?\[x\]\s*Access granting required/im.test(body);
-            const link = body.match(/https:\/\/portal\.ananinja\.com\/#\/fsm\/tickets\/(\d+)/);
+            const number = context.payload.pull_request.number;
+            const author = context.payload.pull_request.user || {};
+            const marker = '<!-- access-check -->';
+            const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+            // Bots (Dependabot, deploy bots) don't grant access.
+            if (author.type === 'Bot' || /\[bot\]$/.test(author.login || '')) {
+              core.info(`Opened by ${author.login}: no access answer needed.`);
+              return;
+            }
 
             const howTo =
               'Add this to the PR description and tick one box:\n\n' +
@@ -32,32 +48,66 @@ jobs:
               '- [ ] No access granting required\n' +
               '- [ ] Access granting required. FSM ticket (must list the titles and accesses needed):\n```';
 
-            let error = null;
-            const after = '\n\nAfter editing the description, open the failed **access-check** check and click **Re-run jobs**.';
-            if (!no && !yes) error = 'Is access granting required? Tick one box in the **Access** section.\n\n' + howTo + after;
-            else if (no && yes) error = 'Tick only one box in the **Access** section.' + after;
-            else if (yes && !link)
-              error = 'Access is required: paste the FSM ticket link (`https://portal.ananinja.com/#/fsm/tickets/<id>`) listing the titles and accesses needed.' + after;
-
-            // One bot comment per PR, updated on every run.
-            const marker = '<!-- access-check -->';
-            const text = marker + '\n' + (error
-              ? `❌ **Access check:** ${error}`
-              : no
-                ? '✅ **Access check:** no access granting required.'
-                : `✅ **Access check:** FSM ticket [#${link[1]}](${link[0]}) linked.`);
-            try {
-              const comments = await github.paginate(github.rest.issues.listComments, {
-                ...context.repo, issue_number: pr.number, per_page: 100 });
-              const mine = comments.find(c => c.body && c.body.includes(marker));
-              if (mine) await github.rest.issues.updateComment({ ...context.repo, comment_id: mine.id, body: text });
-              else await github.rest.issues.createComment({ ...context.repo, issue_number: pr.number, body: text });
-            } catch (e) {
-              core.warning(`Could not post the PR comment: ${e.message}`);
+            // Returns null when answered correctly, otherwise the message to show.
+            function evaluate(body) {
+              body = body || '';
+              const box = '^\\s*(?:[-*+]\\s*)?\\[[xX]\\]\\s*';
+              const no = new RegExp(box + 'No access(?: granting)? required', 'im').test(body);
+              const yes = new RegExp(box + 'Access(?: granting)? required', 'im').test(body);
+              const link = body.match(/https?:\/\/portal\.ananinja\.com\/#?\/?fsm\/tickets\/(\d+)/i);
+              if (!no && !yes) return { error: 'Is access granting required? Tick one box in the **Access** section.\n\n' + howTo };
+              if (no && yes) return { error: 'Tick only one box in the **Access** section.' };
+              if (yes && !link) return { error: 'Access is required: paste the FSM ticket link (`https://portal.ananinja.com/#/fsm/tickets/<id>`) listing the titles and accesses needed.' };
+              return { ok: no ? '✅ **Access check:** no access granting required.'
+                              : `✅ **Access check:** FSM ticket [#${link[1]}](${link[0]}) linked.` };
             }
 
-            if (error) {
-              const rerun = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-              core.setFailed(error.split('\n')[0]);
-              core.summary.addRaw(`After editing the PR description, re-run this job: ${rerun}`).write();
+            // One bot comment per PR, updated in place.
+            let commentId = null;
+            async function say(text) {
+              const body = marker + '\n' + text;
+              try {
+                if (commentId === null) {
+                  const comments = await github.paginate(github.rest.issues.listComments, {
+                    ...context.repo, issue_number: number, per_page: 100 });
+                  const mine = comments.find(c => c.body && c.body.includes(marker));
+                  commentId = mine ? mine.id : undefined;
+                  if (mine && mine.body === body) return;
+                }
+                if (commentId) await github.rest.issues.updateComment({ ...context.repo, comment_id: commentId, body });
+                else commentId = (await github.rest.issues.createComment({ ...context.repo, issue_number: number, body })).data.id;
+              } catch (e) {
+                core.warning(`Could not post the PR comment: ${e.message}`);
+              }
             }
+
+            async function current() {
+              const { data } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+              return data;
+            }
+
+            const waitMin = Number(process.env.WAIT_MINUTES);
+            const deadline = Date.now() + waitMin * 60 * 1000;
+            let pr = await current();
+            let result = evaluate(pr.body);
+            let announced = null;
+            while (result.error) {
+              if (pr.state !== 'open') { core.info('PR is no longer open.'); return; }
+              if (announced !== result.error) {
+                await say(`⏳ **Access check:** ${result.error}\n\n` +
+                  `_This check is waiting: it turns green by itself within a few seconds of you saving the description. No need to re-run it._`);
+                announced = result.error;
+              }
+              if (Date.now() > deadline) {
+                const msg = `No answer in the **Access** section after ${waitMin} minutes. ${result.error}\n\n` +
+                  'After editing the description, open the failed **access-check** check and click **Re-run jobs** (or push a commit).';
+                await say(`❌ **Access check:** ${msg}`);
+                core.setFailed(result.error.split('\n')[0]);
+                return;
+              }
+              await sleep(Number(process.env.POLL_SECONDS) * 1000);
+              try { pr = await current(); result = evaluate(pr.body); }
+              catch (e) { core.warning(`Could not read the PR: ${e.message}`); }
+            }
+            await say(result.ok);
+            core.info(result.ok);
