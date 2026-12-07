@@ -4,9 +4,10 @@ name: access-check
 # The developer answers in the PR description.
 #
 # GitHub does not start ruleset-required workflows when a PR description is edited, so when
-# the answer is missing this job does not fail right away: it stays running and re-reads the
-# description every 20 seconds, and turns green by itself as soon as a box is ticked. Only if
-# nobody answers within WAIT_MINUTES does it fail (then re-run it, or push a commit).
+# the answer is missing this job does not fail right away: it re-reads the description up to
+# MAX_TRIES times, POLL_SECONDS apart, and turns green by itself as soon as a box is ticked.
+# After the last try it fails (then re-run it, or push a commit).
+# PRs opened before GRANDFATHER_BEFORE (when the check was re-enabled) pass without an answer.
 on:
   pull_request:
     types: [opened, edited, synchronize, reopened, ready_for_review]
@@ -23,18 +24,26 @@ concurrency:
 jobs:
   access-check:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 10
     steps:
       - uses: actions/github-script@v7
         env:
-          WAIT_MINUTES: '30'
-          POLL_SECONDS: '20'
+          MAX_TRIES: '5'
+          POLL_SECONDS: '30'
+          GRANDFATHER_BEFORE: '2026-12-07T10:05:13Z'
         with:
           script: |
             const number = context.payload.pull_request.number;
             const author = context.payload.pull_request.user || {};
             const marker = '<!-- access-check -->';
             const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+            // PRs that were already open when the check was re-enabled are not held up.
+            const opened = context.payload.pull_request.created_at;
+            if (opened && new Date(opened) < new Date(process.env.GRANDFATHER_BEFORE)) {
+              core.info(`Opened ${opened}, before the access check was re-enabled: no answer needed.`);
+              return;
+            }
 
             // Bots (Dependabot, deploy bots) don't grant access.
             if (author.type === 'Bot' || /\[bot\]$/.test(author.login || '')) {
@@ -86,8 +95,8 @@ jobs:
               return data;
             }
 
-            const waitMin = Number(process.env.WAIT_MINUTES);
-            const deadline = Date.now() + waitMin * 60 * 1000;
+            const maxTries = Number(process.env.MAX_TRIES);
+            let tries = 1;
             let pr = await current();
             let result = evaluate(pr.body);
             let announced = null;
@@ -95,17 +104,18 @@ jobs:
               if (pr.state !== 'open') { core.info('PR is no longer open.'); return; }
               if (announced !== result.error) {
                 await say(`⏳ **Access check:** ${result.error}\n\n` +
-                  `_This check is waiting: it turns green by itself within a few seconds of you saving the description. No need to re-run it._`);
+                  `_This check looks at the description ${maxTries} times, ${process.env.POLL_SECONDS} seconds apart, and turns green by itself if you tick a box in that time. After that, re-run it._`);
                 announced = result.error;
               }
-              if (Date.now() > deadline) {
-                const msg = `No answer in the **Access** section after ${waitMin} minutes. ${result.error}\n\n` +
+              if (tries >= maxTries) {
+                const msg = `No answer in the **Access** section after ${maxTries} checks. ${result.error}\n\n` +
                   'After editing the description, open the failed **access-check** check and click **Re-run jobs** (or push a commit).';
                 await say(`❌ **Access check:** ${msg}`);
                 core.setFailed(result.error.split('\n')[0]);
                 return;
               }
               await sleep(Number(process.env.POLL_SECONDS) * 1000);
+              tries++;
               try { pr = await current(); result = evaluate(pr.body); }
               catch (e) { core.warning(`Could not read the PR: ${e.message}`); }
             }
